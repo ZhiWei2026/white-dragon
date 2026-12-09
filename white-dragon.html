@@ -1,0 +1,1984 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>云海白龙 · 30秒一镜到底</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #030711;
+    user-select: none; -webkit-user-select: none;
+  }
+  canvas { display: block; width: 100%; height: 100%; }
+  #hud-controls {
+    position: fixed; right: 14px; bottom: 14px; z-index: 10;
+    display: flex; gap: 8px; align-items: center;
+    opacity: 0.42; transition: opacity 0.25s ease;
+  }
+  #hud-controls:hover { opacity: 0.92; }
+  .icon-btn {
+    width: 28px; height: 28px; border-radius: 50%;
+    border: 1px solid rgba(210, 228, 255, 0.35);
+    background: rgba(8, 14, 28, 0.55);
+    color: #dbeafe; cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+    backdrop-filter: blur(4px);
+    padding: 0; outline: none;
+  }
+  .icon-btn svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"
+  }
+}
+</script>
+</head>
+<body>
+<div id="hud-controls">
+  <button id="btn-mute" class="icon-btn" title="静音/开启声音" aria-label="静音/开启声音">
+    <svg id="icon-vol-off" viewBox="0 0 24 24"><path d="M11 5L6 9H2v6h4l5 4V5z"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+    <svg id="icon-vol-on" viewBox="0 0 24 24" style="display:none"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+  </button>
+  <button id="btn-replay" class="icon-btn" title="重播" aria-label="重播">
+    <svg viewBox="0 0 24 24"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+  </button>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ============================================================================
+// 1. DETERMINISTIC TIME & MATH HELPERS
+// ============================================================================
+const DURATION = 30.0;
+const urlParams = new URLSearchParams(window.location.search);
+const tParam = urlParams.get('t');
+const isFrozen = tParam !== null && !Number.isNaN(parseFloat(tParam));
+const frozenT = isFrozen ? Math.max(0, Math.min(DURATION, parseFloat(tParam))) : 0;
+
+function clamp(x, a, b) { return Math.max(a, Math.min(b, x)); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function smoothstep(e0, e1, x) {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+function mixVec3(out, a, b, t) {
+  out.x = a.x + (b.x - a.x) * t;
+  out.y = a.y + (b.y - a.y) * t;
+  out.z = a.z + (b.z - a.z) * t;
+  return out;
+}
+
+// ============================================================================
+// 2. RENDERER, HDR TARGET, BLOOM & CINEMATIC POST-PROCESSING
+// ============================================================================
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+renderer.setSize(window.innerWidth, window.innerHeight);
+let resScale = Math.min(window.devicePixelRatio || 1, 1.5);
+renderer.setPixelRatio(resScale);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(44, window.innerWidth / window.innerHeight, 0.2, 1200);
+
+// HDR RenderTarget + 2-level Bloom (No external postprocessing libraries)
+const useHalfFloat = renderer.capabilities.isWebGL2 && (renderer.extensions.has('EXT_color_buffer_float') || renderer.extensions.has('EXT_color_buffer_half_float'));
+function createRT(w, h) {
+  return new THREE.WebGLRenderTarget(Math.max(2, w), Math.max(2, h), {
+    type: useHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType,
+    minFilter: THREE.LinearFilter,
+    magFilter: THREE.LinearFilter,
+    format: THREE.RGBAFormat,
+    depthBuffer: true
+  });
+}
+let rw = Math.floor(window.innerWidth * resScale);
+let rh = Math.floor(window.innerHeight * resScale);
+let rtScene = createRT(rw, rh);
+let rtBright = createRT(rw >> 1, rh >> 1);
+let rtBlurA = createRT(rw >> 1, rh >> 1);
+let rtBlurB = createRT(rw >> 1, rh >> 1);
+let rtBlur2A = createRT(rw >> 2, rh >> 2);
+let rtBlur2B = createRT(rw >> 2, rh >> 2);
+
+const postScene = new THREE.Scene();
+const postCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+const quadGeo = new THREE.PlaneGeometry(2, 2);
+
+const brightMat = new THREE.ShaderMaterial({
+  uniforms: { tDiffuse: { value: null }, uThreshold: { value: 1.05 } },
+  vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=vec4(position.xy,0.0,1.0); }`,
+  fragmentShader: `
+    uniform sampler2D tDiffuse; uniform float uThreshold; varying vec2 vUv;
+    void main(){
+      vec3 c = texture2D(tDiffuse, vUv).rgb;
+      float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+      float k = smoothstep(uThreshold, uThreshold + 0.6, lum);
+      gl_FragColor = vec4(c * k, 1.0);
+    }
+  `,
+  depthTest: false, depthWrite: false
+});
+
+const blurMat = new THREE.ShaderMaterial({
+  uniforms: { tDiffuse: { value: null }, uDir: { value: new THREE.Vector2(1, 0) }, uTexel: { value: new THREE.Vector2(1 / 640, 1 / 360) } },
+  vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=vec4(position.xy,0.0,1.0); }`,
+  fragmentShader: `
+    uniform sampler2D tDiffuse; uniform vec2 uDir; uniform vec2 uTexel; varying vec2 vUv;
+    void main(){
+      vec2 stepUv = uDir * uTexel * 1.45;
+      vec3 sum = texture2D(tDiffuse, vUv).rgb * 0.227027;
+      sum += texture2D(tDiffuse, vUv + stepUv * 1.0).rgb * 0.1945946;
+      sum += texture2D(tDiffuse, vUv - stepUv * 1.0).rgb * 0.1945946;
+      sum += texture2D(tDiffuse, vUv + stepUv * 2.0).rgb * 0.1216216;
+      sum += texture2D(tDiffuse, vUv - stepUv * 2.0).rgb * 0.1216216;
+      sum += texture2D(tDiffuse, vUv + stepUv * 3.0).rgb * 0.054054;
+      sum += texture2D(tDiffuse, vUv - stepUv * 3.0).rgb * 0.054054;
+      sum += texture2D(tDiffuse, vUv + stepUv * 4.0).rgb * 0.016216;
+      sum += texture2D(tDiffuse, vUv - stepUv * 4.0).rgb * 0.016216;
+      gl_FragColor = vec4(sum, 1.0);
+    }
+  `,
+  depthTest: false, depthWrite: false
+});
+
+const compositeMat = new THREE.ShaderMaterial({
+  uniforms: {
+    tScene: { value: null },
+    tBloom1: { value: null },
+    tBloom2: { value: null },
+    uFade: { value: 1.0 }
+  },
+  vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=vec4(position.xy,0.0,1.0); }`,
+  fragmentShader: `
+    uniform sampler2D tScene;
+    uniform sampler2D tBloom1;
+    uniform sampler2D tBloom2;
+    uniform float uFade;
+    varying vec2 vUv;
+    vec3 aces(vec3 x){
+      return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14), 0.0, 1.0);
+    }
+    void main(){
+      vec3 col = texture2D(tScene, vUv).rgb;
+      vec3 b1 = texture2D(tBloom1, vUv).rgb;
+      vec3 b2 = texture2D(tBloom2, vUv).rgb;
+      col += b1 * 0.42 + b2 * 0.58;
+      // Cold-silver shadows & warm-gold highlight cinematic grading
+      float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+      vec3 shadowTint = vec3(0.86, 0.93, 1.08);
+      vec3 highTint = vec3(1.06, 1.01, 0.95);
+      col *= mix(shadowTint, highTint, smoothstep(0.05, 0.85, luma));
+      col = aces(col * 1.05);
+      // Subtle vignette
+      vec2 p = vUv * 2.0 - 1.0;
+      float vig = 1.0 - dot(p * vec2(0.85, 1.0), p * vec2(0.85, 1.0)) * 0.22;
+      col *= clamp(vig, 0.45, 1.0) * uFade;
+      col = pow(col, vec3(1.0 / 2.2));
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `,
+  depthTest: false, depthWrite: false
+});
+
+const postQuad = new THREE.Mesh(quadGeo, brightMat);
+postScene.add(postQuad);
+
+function resizeRTs() {
+  rw = Math.max(2, Math.floor(window.innerWidth * resScale));
+  rh = Math.max(2, Math.floor(window.innerHeight * resScale));
+  rtScene.setSize(rw, rh);
+  rtBright.setSize(Math.max(2, rw >> 1), Math.max(2, rh >> 1));
+  rtBlurA.setSize(Math.max(2, rw >> 1), Math.max(2, rh >> 1));
+  rtBlurB.setSize(Math.max(2, rw >> 1), Math.max(2, rh >> 1));
+  rtBlur2A.setSize(Math.max(2, rw >> 2), Math.max(2, rh >> 2));
+  rtBlur2B.setSize(Math.max(2, rw >> 2), Math.max(2, rh >> 2));
+}
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  resizeRTs();
+});
+
+// ============================================================================
+// 3. SHARED GLSL NOISE & LIGHTING LIBRARY
+// ============================================================================
+const GLSL_COMMON = `
+  float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+  float hash13(vec3 p3) {
+    p3 = fract(p3 * 0.1031);
+    p3 += dot(p3, p3.zyx + 31.32);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+  float noise2D(vec2 p) {
+    vec2 i = floor(p); vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash12(i);
+    float b = hash12(i + vec2(1.0, 0.0));
+    float c = hash12(i + vec2(0.0, 1.0));
+    float d = hash12(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+  }
+  float fbm2D(vec2 p) {
+    float v = 0.0, a = 0.5;
+    mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+    for (int i = 0; i < 4; i++) {
+      v += a * noise2D(p);
+      p = rot * p * 2.03 + vec2(17.1, 31.7);
+      a *= 0.5;
+    }
+    return v;
+  }
+  float cloudHeightAt(vec2 xz, float t) {
+    vec2 p = xz * 0.032 + vec2(t * 0.045, t * 0.018);
+    float h = (fbm2D(p) - 0.5) * 2.2;
+    h += (noise2D(xz * 0.09 - vec2(t * 0.08, 0.0)) - 0.5) * 0.55;
+    return h;
+  }
+`;
+
+const uShared = {
+  uTime: { value: 0 },
+  uMoonDir: { value: new THREE.Vector3(0.28, 0.42, -0.86).normalize() },
+  uMoonColor: { value: new THREE.Color(0.76, 0.86, 1.0) },
+  uOrbPos: { value: new THREE.Vector3(0, 10, 0) },
+  uOrbColor: { value: new THREE.Color(1.0, 0.72, 0.30) },
+  uOrbIntensity: { value: 1.0 },
+  uRoar: { value: 0.0 },
+  uWakePos: { value: new THREE.Vector3(0, -100, 0) },
+  uWakeStrength: { value: 0.0 },
+  uTrailPos: { value: new THREE.Vector3(0, -100, 0) },
+  uTrailStrength: { value: 0.0 }
+};
+
+// ============================================================================
+// 4. SKY DOME, STARS, DISTANT MOUNTAINS & GIANT FULL MOON
+// ============================================================================
+const skyGeo = new THREE.SphereGeometry(550, 48, 32);
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide,
+  depthWrite: false,
+  uniforms: {
+    uTime: uShared.uTime,
+    uMoonDir: uShared.uMoonDir
+  },
+  vertexShader: `
+    varying vec3 vWorldDir;
+    void main(){
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vWorldDir = normalize(wp.xyz);
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    ${GLSL_COMMON}
+    uniform float uTime;
+    uniform vec3 uMoonDir;
+    varying vec3 vWorldDir;
+    void main(){
+      vec3 d = normalize(vWorldDir);
+      float h = clamp(d.y, -0.2, 1.0);
+      vec3 col = mix(vec3(0.03, 0.06, 0.13), vec3(0.008, 0.015, 0.042), smoothstep(0.0, 0.65, h));
+      // Subtle horizon glow
+      col += vec3(0.08, 0.12, 0.22) * exp(-abs(d.y - 0.03) * 9.0) * 0.7;
+
+      // Stars
+      if (d.y > 0.03) {
+        vec2 starUv = vec2(atan(d.z, d.x), asin(clamp(d.y, -1.0, 1.0))) * 95.0;
+        vec2 sid = floor(starUv);
+        vec2 sf = fract(starUv) - 0.5;
+        float rnd = hash12(sid);
+        if (rnd > 0.968) {
+          float dist = length(sf);
+          float twinkle = 0.65 + 0.35 * sin(uTime * (2.0 + rnd * 5.0) + rnd * 40.0);
+          float star = smoothstep(0.16, 0.0, dist) * twinkle * smoothstep(0.03, 0.18, d.y);
+          col += vec3(0.85, 0.92, 1.0) * star * 1.4;
+        }
+      }
+
+      // Distant mountain silhouettes along horizon
+      float az = atan(d.z, d.x);
+      float mtn = 0.025 + 0.045 * fbm2D(vec2(az * 3.5, 1.2)) + 0.02 * noise2D(vec2(az * 11.0, 4.7));
+      float mtnMask = smoothstep(mtn + 0.006, mtn - 0.004, d.y) * smoothstep(-0.02, 0.01, d.y);
+      col = mix(col, vec3(0.02, 0.038, 0.08), mtnMask * 0.85);
+
+      // Giant Full Moon + Lunar Halo
+      float mDot = dot(d, normalize(uMoonDir));
+      float ang = acos(clamp(mDot, -1.0, 1.0));
+      float moonRadius = 0.125;
+      if (ang < moonRadius * 1.05) {
+        vec3 upRef = vec3(0.0, 1.0, 0.0);
+        vec3 mRight = normalize(cross(upRef, uMoonDir));
+        vec3 mUp = cross(uMoonDir, mRight);
+        vec2 mUv = vec2(dot(d, mRight), dot(d, mUp)) / moonRadius;
+        float r2 = dot(mUv, mUv);
+        float edge = smoothstep(1.0, 0.96, sqrt(r2));
+        float maria = fbm2D(mUv * 2.8 + vec2(2.4, 1.1));
+        float crater = noise2D(mUv * 8.0);
+        vec3 moonCol = mix(vec3(0.76, 0.84, 0.96), vec3(1.18, 1.24, 1.32), smoothstep(0.32, 0.72, maria * 0.8 + crater * 0.2));
+        float limb = 0.78 + 0.22 * sqrt(max(0.0, 1.0 - r2));
+        col = mix(col, moonCol * limb * 1.35, edge);
+      }
+      // Atmospheric Moon Halo (Inner + Outer corona)
+      float halo1 = exp(-ang * 14.0) * 0.65;
+      float halo2 = exp(-ang * 4.5) * 0.22;
+      float ring = exp(-pow((ang - moonRadius * 2.15) * 18.0, 2.0)) * 0.16;
+      col += vec3(0.68, 0.82, 1.0) * (halo1 + halo2 + ring);
+
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `
+});
+scene.add(new THREE.Mesh(skyGeo, skyMat));
+
+// ============================================================================
+// 5. THREE-LAYER CLOUD SEA (SOLID DISPLACED + DRIFTING SHEETS + HIGH MIST)
+// ============================================================================
+// Layer 1: Solid displaced cloud surface
+const cloudGeo = new THREE.PlaneGeometry(360, 360, 180, 180);
+cloudGeo.rotateX(-Math.PI / 2);
+const cloudBaseMat = new THREE.ShaderMaterial({
+  uniforms: {
+    uTime: uShared.uTime,
+    uMoonDir: uShared.uMoonDir,
+    uOrbPos: uShared.uOrbPos,
+    uOrbColor: uShared.uOrbColor,
+    uWakePos: uShared.uWakePos,
+    uWakeStrength: uShared.uWakeStrength,
+    uTrailPos: uShared.uTrailPos,
+    uTrailStrength: uShared.uTrailStrength,
+    uRidgePos: { value: new THREE.Vector3(0, -100, 0) },
+    uRidgeStrength: { value: 0.0 }
+  },
+  vertexShader: `
+    ${GLSL_COMMON}
+    uniform float uTime;
+    uniform vec3 uWakePos; uniform float uWakeStrength;
+    uniform vec3 uRidgePos; uniform float uRidgeStrength;
+    varying vec3 vWorldPos;
+    varying float vHeight;
+    varying float vRidge;
+    void main(){
+      vec3 pos = position;
+      float h = cloudHeightAt(pos.xz, uTime);
+      // Underwater dragon ridge bulge (t < 3s)
+      float dRidge = length(pos.xz - uRidgePos.xz);
+      float ridge = exp(-dRidge * dRidge * 0.045) * uRidgeStrength * 1.15;
+      // Dive vortex depression & rim (t > 25s)
+      float dWake = length(pos.xz - uWakePos.xz);
+      float wakeRing = (exp(-pow((dWake - 3.6) * 0.45, 2.0)) * 1.1 - exp(-dWake * dWake * 0.14) * 1.2) * uWakeStrength;
+      pos.y += h + ridge + wakeRing;
+      vec4 wp = modelMatrix * vec4(pos, 1.0);
+      vWorldPos = wp.xyz;
+      vHeight = h + ridge + wakeRing;
+      vRidge = ridge;
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    ${GLSL_COMMON}
+    uniform float uTime;
+    uniform vec3 uMoonDir;
+    uniform vec3 uOrbPos;
+    uniform vec3 uOrbColor;
+    uniform vec3 uTrailPos;
+    uniform float uTrailStrength;
+    varying vec3 vWorldPos;
+    varying float vHeight;
+    varying float vRidge;
+    void main(){
+      float eps = 0.65;
+      float hL = cloudHeightAt(vWorldPos.xz - vec2(eps, 0.0), uTime);
+      float hR = cloudHeightAt(vWorldPos.xz + vec2(eps, 0.0), uTime);
+      float hD = cloudHeightAt(vWorldPos.xz - vec2(0.0, eps), uTime);
+      float hU = cloudHeightAt(vWorldPos.xz + vec2(0.0, eps), uTime);
+      vec3 N = normalize(vec3(hL - hR, 2.0 * eps, hD - hU));
+      vec3 V = normalize(cameraPosition - vWorldPos);
+      float diff = max(dot(N, normalize(uMoonDir)), 0.0);
+      float wrap = max(0.0, (dot(N, normalize(uMoonDir)) + 0.55) / 1.55);
+      float detail = fbm2D(vWorldPos.xz * 0.12 + vec2(uTime * 0.08, -uTime * 0.03));
+
+      vec3 deepCol = vec3(0.11, 0.17, 0.28);
+      vec3 litCol = vec3(0.68, 0.78, 0.94);
+      vec3 col = mix(deepCol, litCol, clamp(wrap * 0.75 + detail * 0.35 + vHeight * 0.12, 0.0, 1.0));
+      col += vec3(0.16, 0.22, 0.34) * pow(1.0 - max(dot(N, V), 0.0), 2.5) * 0.45;
+
+      // Underwater dragon shadow & luminous ridge (0-3s)
+      col *= 1.0 - vRidge * 0.35;
+
+      // Warm Pearl illumination on clouds
+      vec3 toOrb = uOrbPos - vWorldPos;
+      float orbDist = length(toOrb);
+      float orbAtt = 1.0 / (1.0 + 0.012 * orbDist * orbDist);
+      col += uOrbColor * orbAtt * (0.45 + 0.55 * max(dot(N, normalize(toOrb)), 0.0)) * 1.4;
+
+      // Glowing tail-fin arc trail on cloud surface (t = 26..29s)
+      float dTrail = length(vWorldPos.xz - uTrailPos.xz);
+      float trailGlow = exp(-dTrail * dTrail * 0.18) * uTrailStrength;
+      col += vec3(1.0, 0.78, 0.35) * trailGlow * 1.65;
+
+      // Distance horizon fog (near sharp, far misty)
+      float camDist = length(vWorldPos.xz - cameraPosition.xz);
+      float fog = smoothstep(55.0, 175.0, camDist);
+      vec3 fogCol = vec3(0.03, 0.055, 0.12);
+      col = mix(col, fogCol, fog);
+
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `
+});
+scene.add(new THREE.Mesh(cloudGeo, cloudBaseMat));
+
+// Layer 2: Mid-layer drifting semi-transparent cloud sheets
+const midCloudGroup = new THREE.Group();
+const midCloudMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  uniforms: {
+    uTime: uShared.uTime,
+    uOrbPos: uShared.uOrbPos,
+    uOrbColor: uShared.uOrbColor
+  },
+  vertexShader: `
+    varying vec2 vUv; varying vec3 vWorldPos;
+    void main(){
+      vUv = uv;
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vWorldPos = wp.xyz;
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    ${GLSL_COMMON}
+    uniform float uTime; uniform vec3 uOrbPos; uniform vec3 uOrbColor;
+    varying vec2 vUv; varying vec3 vWorldPos;
+    void main(){
+      vec2 p = vWorldPos.xz * 0.055 + vec2(uTime * 0.06, uTime * 0.02);
+      float n = fbm2D(p);
+      float radial = smoothstep(0.5, 0.12, length(vUv - 0.5));
+      float alpha = smoothstep(0.42, 0.76, n) * radial * 0.42;
+      if (alpha < 0.01) discard;
+      float dOrb = length(uOrbPos - vWorldPos);
+      vec3 col = vec3(0.62, 0.74, 0.92) + uOrbColor * (1.2 / (1.0 + 0.02 * dOrb * dOrb));
+      float camDist = length(vWorldPos.xz - cameraPosition.xz);
+      alpha *= smoothstep(160.0, 45.0, camDist);
+      gl_FragColor = vec4(col, alpha);
+    }
+  `
+});
+for (let i = 0; i < 6; i++) {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(240, 240, 1, 1), midCloudMat);
+  m.rotation.x = -Math.PI / 2;
+  m.position.y = 0.25 + i * 0.28;
+  midCloudGroup.add(m);
+}
+scene.add(midCloudGroup);
+
+// Layer 3: High-altitude thin mist veil
+const highMistGeo = new THREE.PlaneGeometry(340, 340, 1, 1);
+highMistGeo.rotateX(-Math.PI / 2);
+const highMistMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  uniforms: { uTime: uShared.uTime },
+  vertexShader: `varying vec3 vWp; void main(){ vec4 wp=modelMatrix*vec4(position,1.0); vWp=wp.xyz; gl_Position=projectionMatrix*viewMatrix*wp; }`,
+  fragmentShader: `
+    ${GLSL_COMMON}
+    uniform float uTime; varying vec3 vWp;
+    void main(){
+      float n = fbm2D(vWp.xz * 0.022 - vec2(uTime * 0.03, 0.0));
+      float d = length(vWp.xz - cameraPosition.xz);
+      float a = smoothstep(0.45, 0.8, n) * 0.12 * smoothstep(170.0, 30.0, d);
+      gl_FragColor = vec4(0.55, 0.70, 0.92, a);
+    }
+  `
+});
+const highMist = new THREE.Mesh(highMistGeo, highMistMat);
+highMist.position.y = 3.2;
+scene.add(highMist);
+
+// ============================================================================
+// 6. THE DRAGON PEARL (宝珠: 0.8m Nebula Core + Warm Gold Halo + PointLight)
+// ============================================================================
+const pearlGroup = new THREE.Group();
+const pearlCoreGeo = new THREE.SphereGeometry(0.40, 32, 24);
+const pearlCoreMat = new THREE.ShaderMaterial({
+  uniforms: { uTime: uShared.uTime },
+  vertexShader: `
+    varying vec3 vNormal; varying vec3 vLocal; varying vec3 vWorldPos;
+    void main(){
+      vNormal = normalize(normalMatrix * normal);
+      vLocal = position;
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vWorldPos = wp.xyz;
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    ${GLSL_COMMON}
+    uniform float uTime;
+    varying vec3 vNormal; varying vec3 vLocal; varying vec3 vWorldPos;
+    void main(){
+      vec3 V = normalize(cameraPosition - vWorldPos);
+      vec3 N = normalize(vNormal);
+      // Swirling nebula inside the pearl
+      float ang = atan(vLocal.z, vLocal.x) + uTime * 1.4;
+      vec2 swirl = vec2(cos(ang), sin(ang)) * length(vLocal.xz) * 4.0 + vec2(vLocal.y * 3.5, uTime * 0.7);
+      float neb = fbm2D(swirl);
+      float neb2 = fbm2D(swirl * 1.8 - vec2(uTime * 0.9, 0.0));
+      float fres = pow(1.0 - max(dot(N, V), 0.0), 2.2);
+      vec3 core = mix(vec3(1.0, 0.55, 0.14), vec3(1.85, 1.45, 0.75), neb * 0.7 + neb2 * 0.45);
+      core += vec3(1.6, 1.15, 0.55) * fres * 1.25;
+      gl_FragColor = vec4(core * 1.45, 1.0);
+    }
+  `
+});
+pearlGroup.add(new THREE.Mesh(pearlCoreGeo, pearlCoreMat));
+
+const pearlHaloMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  uniforms: { uTime: uShared.uTime },
+  vertexShader: `
+    varying vec2 vUv;
+    void main(){
+      vUv = uv;
+      // Billboard sprite
+      vec4 mvCenter = modelViewMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+      mvCenter.xy += position.xy * 3.6;
+      gl_Position = projectionMatrix * mvCenter;
+    }
+  `,
+  fragmentShader: `
+    varying vec2 vUv; uniform float uTime;
+    void main(){
+      float d = length(vUv - 0.5) * 2.0;
+      float glow = exp(-d * 3.4) * 0.95 + exp(-d * 1.4) * 0.28;
+      float pulse = 0.92 + 0.08 * sin(uTime * 3.2);
+      vec3 col = mix(vec3(1.0, 0.55, 0.15), vec3(1.4, 1.05, 0.55), exp(-d * 4.0));
+      gl_FragColor = vec4(col * glow * pulse, clamp(glow, 0.0, 1.0));
+    }
+  `
+});
+pearlGroup.add(new THREE.Mesh(new THREE.PlaneGeometry(1, 1), pearlHaloMat));
+scene.add(pearlGroup);
+
+// ============================================================================
+// 7. DETERMINISTIC CHOREOGRAPHY: SPINE PATH, PEARL TRAJECTORY & CAMERA
+// ============================================================================
+function getPathPoint(u, out) {
+  // u is continuous arc parameter along the 30-second flight
+  // Act 1 (u in -15..8): Underwater -> breaching up-right out of clouds
+  // Act 2 (u in 8..22): High above clouds, sweeping S-curve & coiling around pearl
+  // Act 3 (u in 22..34): Steady regal cruise at y ~ 11 for close-up roar
+  // Act 4 (u in 34..52): Graceful dive back into clouds at (x~16, z~-4)
+  if (u < 0) {
+    // Sub-cloud approach from left
+    const x = -22 + u * 1.1;
+    const y = -2.2 + 0.3 * Math.sin(u * 0.4);
+    const z = 4.0 + Math.sin(u * 0.25) * 2.5;
+    return out.set(x, y, z);
+  }
+  // Smooth piecewise spline via Hermite/Catmull-Rom anchors
+  return pathCurve.getPoint(clamp(u / 54.0, 0, 1), out);
+}
+
+const pathAnchors = [
+  new THREE.Vector3(-42.0, -2.5,  6.0),
+  new THREE.Vector3(-22.0, -1.8,  4.0),
+  new THREE.Vector3(-5.0,   6.0,  1.0),
+  new THREE.Vector3( 9.0,  12.5, -4.0),
+  new THREE.Vector3( 22.0, 14.0, -14.0),
+  new THREE.Vector3( 6.0,  13.0, -24.0),
+  new THREE.Vector3(-14.0, 11.8, -14.0),
+  new THREE.Vector3(-8.0,  11.8,  2.0),
+  new THREE.Vector3( 8.0,  11.6,  6.5),
+  new THREE.Vector3( 23.0,  9.5,  2.5),
+  new THREE.Vector3( 28.0,  0.6, -3.5),
+  new THREE.Vector3( 32.0, -11.0,-9.0),
+  new THREE.Vector3( 37.0, -24.0,-14.0)
+];
+const pathCurve = new THREE.CatmullRomCurve3(pathAnchors, false, 'catmullrom', 0.5);
+
+function getHeadU(t) {
+  return 4.0 + (t / DURATION) * 116.0;
+}
+
+function evalSpinePoint(s, t, out) {
+  // s = 0 (head) to 1 (tail), body length ~ 60m
+  const headU = getHeadU(t);
+  const u = headU - s * 28.0;
+  const basePt = new THREE.Vector3();
+  if (u <= 0) {
+    basePt.set(-42.0 + u * 1.6, -2.5 + Math.sin(u * 0.2) * 0.3, 6.0);
+  } else if (u >= 100) {
+    basePt.set(37.0 + (u - 100) * 0.9, -24.0 - (u - 100) * 1.4, -14.0);
+  } else {
+    pathCurve.getPoint(clamp(u / 100.0, 0, 1), basePt);
+  }
+
+  // Approximate local tangent for perpendicular traveling wave
+  const u2 = u - 0.35;
+  const p2 = new THREE.Vector3();
+  if (u2 <= 0) p2.set(-42.0 + u2 * 1.6, -2.5, 6.0);
+  else if (u2 >= 100) p2.set(37.0 + (u2 - 100) * 0.9, -24.0 - (u2 - 100) * 1.4, -14.0);
+  else pathCurve.getPoint(clamp(u2 / 100.0, 0, 1), p2);
+
+  const tan = basePt.clone().sub(p2).normalize();
+  const upRef = Math.abs(tan.y) > 0.92 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
+  const right = new THREE.Vector3().crossVectors(tan, upRef).normalize();
+  const up = new THREE.Vector3().crossVectors(right, tan).normalize();
+
+  // Traveling wave: head small -> tail large, propagating from head to tail
+  const amp = lerp(0.18, 2.35, Math.pow(s, 1.25));
+  const phase = s * 13.5 - t * 3.9;
+  const waveH = Math.sin(phase) * amp;
+  const waveV = Math.cos(phase * 0.85 + 0.6) * amp * 0.42;
+
+  out.copy(basePt).addScaledVector(right, waveH).addScaledVector(up, waveV);
+  return out;
+}
+
+function getPearlPosition(t, out) {
+  // Pearl leads in front of the dragon head and orbits gracefully in Act 2
+  const headPos = evalSpinePoint(0, t, new THREE.Vector3());
+  const neckPos = evalSpinePoint(0.04, t, new THREE.Vector3());
+  const fwd = headPos.clone().sub(neckPos).normalize();
+  const right = new THREE.Vector3().crossVectors(fwd, new THREE.Vector3(0, 1, 0)).normalize();
+  const up = new THREE.Vector3().crossVectors(right, fwd).normalize();
+
+  const orbitWeight = smoothstep(7.5, 10.0, t) * (1.0 - smoothstep(15.0, 17.5, t));
+  const leadDist = lerp(4.2, 5.5, orbitWeight);
+  const sideOff = Math.sin(t * 1.35) * (1.2 + orbitWeight * 3.8);
+  const vertOff = 0.8 + Math.cos(t * 1.7) * 0.75 + orbitWeight * 1.4;
+
+  // During roar (t=18..24), pearl hovers calmly in front-left of head as focal point
+  const roarW = smoothstep(17.0, 19.0, t) * (1.0 - smoothstep(23.5, 25.0, t));
+  const finalSide = lerp(sideOff, -2.1, roarW);
+  const finalVert = lerp(vertOff, 0.35, roarW);
+  const finalLead = lerp(leadDist, 4.6, roarW);
+
+  out.copy(headPos)
+    .addScaledVector(fwd, finalLead)
+    .addScaledVector(right, finalSide)
+    .addScaledVector(up, finalVert);
+
+  // Keep pearl above clouds except during final dive (t > 26.2)
+  if (t < 26.2) out.y = Math.max(out.y, 2.2);
+  return out;
+}
+
+// ============================================================================
+// 8. DRAGON BODY: PROCEDURAL SWEPT TUBE + CUSTOM IRIDESCENT SCALE SHADER
+// ============================================================================
+const SEG_U = 240; // >= 220 required
+const SEG_V = 20;  // >= 16 required
+const SPINE_SAMPLES = 48;
+
+function bodyRadius(s) {
+  // Neck ~0.55m -> Chest/Belly max 1.10m at s=0.35 -> Tail tip 0.14m
+  if (s < 0.04) return lerp(0.56, 0.53, s / 0.04);
+  if (s < 0.35) {
+    const k = smoothstep(0.04, 0.35, s);
+    return lerp(0.53, 1.10, k);
+  }
+  const k = (s - 0.35) / 0.65;
+  return lerp(1.10, 0.14, Math.pow(k, 0.85));
+}
+
+const bodyVertexCount = (SEG_U + 1) * (SEG_V + 1);
+const bodyPositions = new Float32Array(bodyVertexCount * 3);
+const bodyNormals = new Float32Array(bodyVertexCount * 3);
+const bodyUvs = new Float32Array(bodyVertexCount * 2);
+const bodyIndices = [];
+
+for (let i = 0; i <= SEG_U; i++) {
+  const u = i / SEG_U;
+  for (let j = 0; j <= SEG_V; j++) {
+    const v = j / SEG_V;
+    const idx = i * (SEG_V + 1) + j;
+    bodyUvs[idx * 2] = u;
+    bodyUvs[idx * 2 + 1] = v;
+  }
+}
+for (let i = 0; i < SEG_U; i++) {
+  for (let j = 0; j < SEG_V; j++) {
+    const a = i * (SEG_V + 1) + j;
+    const b = (i + 1) * (SEG_V + 1) + j;
+    const c = (i + 1) * (SEG_V + 1) + (j + 1);
+    const d = i * (SEG_V + 1) + (j + 1);
+    bodyIndices.push(a, b, d, b, c, d);
+  }
+}
+
+const bodyGeo = new THREE.BufferGeometry();
+bodyGeo.setAttribute('position', new THREE.BufferAttribute(bodyPositions, 3));
+bodyGeo.setAttribute('normal', new THREE.BufferAttribute(bodyNormals, 3));
+bodyGeo.setAttribute('uv', new THREE.BufferAttribute(bodyUvs, 2));
+bodyGeo.setIndex(bodyIndices);
+
+const dragonBodyMat = new THREE.ShaderMaterial({
+  uniforms: {
+    uTime: uShared.uTime,
+    uMoonDir: uShared.uMoonDir,
+    uMoonColor: uShared.uMoonColor,
+    uOrbPos: uShared.uOrbPos,
+    uOrbColor: uShared.uOrbColor,
+    uRoar: uShared.uRoar
+  },
+  vertexShader: `
+    uniform float uTime;
+    uniform float uRoar;
+    varying vec3 vNormal;
+    varying vec3 vWorldPos;
+    varying vec2 vUv;
+    void main(){
+      vUv = uv;
+      vec3 pos = position;
+      // Neck resonance vibration during dragon roar
+      float neckMask = smoothstep(0.02, 0.08, uv.x) * (1.0 - smoothstep(0.14, 0.24, uv.x));
+      pos += normal * sin(uv.x * 110.0 - uTime * 38.0) * 0.028 * neckMask * uRoar;
+      vec4 wp = modelMatrix * vec4(pos, 1.0);
+      vWorldPos = wp.xyz;
+      vNormal = normalize(mat3(modelMatrix) * normal);
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    ${GLSL_COMMON}
+    uniform float uTime;
+    uniform vec3 uMoonDir;
+    uniform vec3 uMoonColor;
+    uniform vec3 uOrbPos;
+    uniform vec3 uOrbColor;
+    uniform float uRoar;
+    varying vec3 vNormal;
+    varying vec3 vWorldPos;
+    varying vec2 vUv;
+
+    void main(){
+      vec3 N = normalize(vNormal);
+      vec3 V = normalize(cameraPosition - vWorldPos);
+      // Ring angle: vUv.y=0.5 is dorsal top, 0.0/1.0 is ventral belly
+      float theta = (vUv.y - 0.5) * 6.2831853;
+      float bellyFactor = smoothstep(-0.35, -0.78, cos(theta));
+
+      // Scale grid: staggered semicircular fish scales on back/flanks
+      float scaleCols = 22.0;
+      float scaleRows = 150.0;
+      vec2 grid = vec2(vUv.x * scaleRows, vUv.y * scaleCols);
+      float rowId = floor(grid.x);
+      grid.y += mod(rowId, 2.0) * 0.5;
+      vec2 cell = fract(grid);
+      vec2 p = cell - vec2(0.5, 0.5);
+      // Semicircular scale shape
+      float r = length(vec2(p.x * 0.95, p.y));
+      float scaleMask = smoothstep(0.54, 0.42, r);
+      float scaleEdge = smoothstep(0.52, 0.46, r) - smoothstep(0.46, 0.34, r);
+
+      // Belly plates: horizontal segmented pale-gold/ivory scutes
+      float bellySeg = fract(vUv.x * 95.0);
+      float bellyGroove = smoothstep(0.0, 0.14, bellySeg) * smoothstep(1.0, 0.86, bellySeg);
+
+      // Tangent frame perturbation for individual scale normal
+      vec3 upRef = abs(N.y) > 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
+      vec3 T = normalize(cross(upRef, N));
+      vec3 B = cross(N, T);
+      vec3 scaleN = normalize(N + T * (-p.x * 0.42 * scaleMask) + B * (-p.y * 0.52 * scaleMask));
+      vec3 bellyN = normalize(N + T * ((bellySeg - 0.5) * 0.32));
+      vec3 finalN = normalize(mix(scaleN, bellyN, bellyFactor));
+
+      // Iridescent pearlescent color (cyan / rose / gold shift by view angle)
+      float ndv = clamp(dot(finalN, V), 0.0, 1.0);
+      float iridPhase = (1.0 - ndv) * 4.5 + vUv.x * 3.0;
+      vec3 irid = vec3(
+        0.92 + 0.10 * sin(iridPhase + 0.4),
+        0.95 + 0.08 * sin(iridPhase + 2.2),
+        1.00 + 0.10 * sin(iridPhase + 4.1)
+      );
+      vec3 baseScale = mix(vec3(0.84, 0.88, 0.94), vec3(1.04, 1.05, 1.08), scaleMask) * irid;
+      baseScale -= vec3(0.14, 0.13, 0.12) * scaleEdge;
+
+      vec3 bellyCol = mix(vec3(0.76, 0.72, 0.62), vec3(0.98, 0.94, 0.83), bellyGroove);
+      vec3 albedo = mix(baseScale, bellyCol, bellyFactor);
+
+      // Lighting: 1) Cold-silver Moonlight
+      vec3 Lmoon = normalize(uMoonDir);
+      float diffMoon = max(dot(finalN, Lmoon), 0.0);
+      vec3 Hmoon = normalize(Lmoon + V);
+      float specMoonTight = pow(max(dot(finalN, Hmoon), 0.0), 140.0) * 1.15;
+      float specMoonBroad = pow(max(dot(finalN, Hmoon), 0.0), 26.0) * 0.32;
+
+      // 2) Warm-gold Pearl Point Light
+      vec3 toOrb = uOrbPos - vWorldPos;
+      float orbDist = length(toOrb);
+      vec3 Lorb = toOrb / max(orbDist, 0.001);
+      float orbAtt = 1.0 / (1.0 + 0.007 * orbDist * orbDist);
+      float diffOrb = max(dot(finalN, Lorb), 0.0);
+      vec3 Horb = normalize(Lorb + V);
+      float specOrb = pow(max(dot(finalN, Horb), 0.0), 90.0) * 1.25;
+
+      // 3) Cloud bounce fill + Moonlight Rim
+      float cloudBounce = clamp(-finalN.y * 0.5 + 0.5, 0.0, 1.0) * 0.22;
+      float rim = pow(1.0 - ndv, 3.0) * 0.85;
+
+      vec3 col = albedo * (uMoonColor * (diffMoon * 0.82 + 0.14) + vec3(0.24, 0.32, 0.48) * cloudBounce);
+      col += albedo * uOrbColor * diffOrb * orbAtt * 2.6;
+      col += uMoonColor * (specMoonTight + specMoonBroad + rim * 0.85);
+      col += uOrbColor * specOrb * orbAtt * 2.2;
+
+      // Soft mist blend when submerged near cloud surface (prevents hard intersection line)
+      float cy = cloudHeightAt(vWorldPos.xz, uTime);
+      float depthBelow = cy - vWorldPos.y;
+      if (depthBelow > -0.6) {
+        float mist = smoothstep(-0.6, 0.85, depthBelow);
+        col = mix(col, vec3(0.45, 0.56, 0.74), mist * 0.65);
+      }
+
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `
+});
+
+const dragonBodyMesh = new THREE.Mesh(bodyGeo, dragonBodyMat);
+dragonBodyMesh.frustumCulled = false;
+scene.add(dragonBodyMesh);
+
+// Spine frame cache for attaching dorsal fins, limbs, head, tail
+const spineFrames = [];
+for (let i = 0; i <= SEG_U; i++) {
+  spineFrames.push({
+    pos: new THREE.Vector3(),
+    tan: new THREE.Vector3(1, 0, 0),
+    norm: new THREE.Vector3(0, 1, 0),
+    binorm: new THREE.Vector3(0, 0, 1),
+    radius: 0.5
+  });
+}
+
+function updateSpineAndBody(t) {
+  const samplePts = [];
+  for (let k = 0; k <= SPINE_SAMPLES; k++) {
+    samplePts.push(evalSpinePoint(k / SPINE_SAMPLES, t, new THREE.Vector3()));
+  }
+  const curve = new THREE.CatmullRomCurve3(samplePts, false, 'catmullrom', 0.5);
+
+  // Parallel transport (Bishop frame) to prevent twisting
+  let prevTan = curve.getTangent(0).normalize();
+  let refUp = Math.abs(prevTan.y) > 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
+  let curBinorm = new THREE.Vector3().crossVectors(prevTan, refUp).normalize();
+  let curNorm = new THREE.Vector3().crossVectors(curBinorm, prevTan).normalize();
+
+  // Ensure initial normal points generally upward
+  if (curNorm.y < 0) { curNorm.negate(); curBinorm.negate(); }
+
+  const rotQ = new THREE.Quaternion();
+  const p = new THREE.Vector3();
+  const vPos = new THREE.Vector3();
+  const vNorm = new THREE.Vector3();
+
+  for (let i = 0; i <= SEG_U; i++) {
+    const s = i / SEG_U;
+    curve.getPoint(s, p);
+    const tan = curve.getTangent(s).normalize();
+    rotQ.setFromUnitVectors(prevTan, tan);
+    curNorm.applyQuaternion(rotQ).normalize();
+    curBinorm.crossVectors(tan, curNorm).normalize();
+    curNorm.crossVectors(curBinorm, tan).normalize();
+    prevTan.copy(tan);
+
+    const r = bodyRadius(s);
+    const fr = spineFrames[i];
+    fr.pos.copy(p);
+    fr.tan.copy(tan);
+    fr.norm.copy(curNorm);
+    fr.binorm.copy(curBinorm);
+    fr.radius = r;
+
+    for (let j = 0; j <= SEG_V; j++) {
+      const v = j / SEG_V;
+      // v=0.5 is top (+norm), v=0/1 is bottom (-norm)
+      const angle = (v - 0.5) * Math.PI * 2.0;
+      const ca = Math.cos(angle);
+      const sa = Math.sin(angle);
+      // Slight oval cross section + flat belly
+      const rx = r * 1.02;
+      const ry = r * (ca < 0 ? 0.86 : 0.96);
+
+      vNorm.copy(curNorm).multiplyScalar(ca).addScaledVector(curBinorm, sa).normalize();
+      vPos.copy(p).addScaledVector(curNorm, ca * ry).addScaledVector(curBinorm, sa * rx);
+
+      const idx = (i * (SEG_V + 1) + j) * 3;
+      bodyPositions[idx] = vPos.x;
+      bodyPositions[idx + 1] = vPos.y;
+      bodyPositions[idx + 2] = vPos.z;
+      bodyNormals[idx] = vNorm.x;
+      bodyNormals[idx + 1] = vNorm.y;
+      bodyNormals[idx + 2] = vNorm.z;
+    }
+  }
+  bodyGeo.attributes.position.needsUpdate = true;
+  bodyGeo.attributes.normal.needsUpdate = true;
+}
+
+// ============================================================================
+// 9. DORSAL FINS (背脊半透明浅青鳍片) & TAIL FIN (鱼尾形双瓣尾鳍)
+// ============================================================================
+const FIN_COUNT = 92;
+const finGeo = new THREE.PlaneGeometry(0.45, 1.0, 2, 4);
+// Taper fin tip
+{
+  const fp = finGeo.attributes.position;
+  for (let i = 0; i < fp.count; i++) {
+    const y = fp.getY(i) + 0.5; // 0..1 from base to tip
+    fp.setY(i, y);
+    const x = fp.getX(i);
+    fp.setX(i, x * (1.0 - y * 0.72) - y * 0.25); // swept backward
+  }
+  finGeo.computeVertexNormals();
+}
+const finMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  uniforms: { uMoonColor: uShared.uMoonColor, uOrbPos: uShared.uOrbPos, uOrbColor: uShared.uOrbColor },
+  vertexShader: `
+    varying vec2 vUv; varying vec3 vWp;
+    void main(){
+      vUv = uv;
+      vec4 wp = modelMatrix * instanceMatrix * vec4(position, 1.0);
+      vWp = wp.xyz;
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    uniform vec3 uMoonColor; uniform vec3 uOrbPos; uniform vec3 uOrbColor;
+    varying vec2 vUv; varying vec3 vWp;
+    void main(){
+      float rays = 0.75 + 0.25 * sin(vUv.x * 28.0);
+      float alpha = smoothstep(0.0, 0.15, vUv.y) * (1.0 - smoothstep(0.65, 1.0, vUv.y)) * 0.72 * rays;
+      vec3 col = mix(vec3(0.88, 0.96, 1.0), vec3(0.48, 0.85, 0.96), vUv.y);
+      float dOrb = length(uOrbPos - vWp);
+      col += uOrbColor * (0.9 / (1.0 + 0.015 * dOrb * dOrb));
+      gl_FragColor = vec4(col * uMoonColor * 1.15, alpha);
+    }
+  `
+});
+const dorsalFins = new THREE.InstancedMesh(finGeo, finMat, FIN_COUNT);
+dorsalFins.frustumCulled = false;
+scene.add(dorsalFins);
+
+// Tail Fin: upper + lower scalloped translucent lobes
+function createTailFinGeo() {
+  const geo = new THREE.PlaneGeometry(3.2, 2.4, 24, 16);
+  const p = geo.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const u = (p.getX(i) + 1.6) / 3.2; // 0 (base) -> 1 (tip)
+    const v = p.getY(i) / 1.2;         // -1..1
+    // Two-lobed fish tail silhouette
+    const lobe = Math.abs(v);
+    const span = lerp(0.18, 1.35, Math.pow(u, 0.75)) * (0.55 + 0.55 * lobe);
+    const notch = 1.0 - Math.exp(-lobe * lobe * 14.0) * 0.55 * smoothstep(0.4, 1.0, u);
+    const x = -u * 3.2 * notch;
+    const y = v * span + Math.sin(u * 10.0) * 0.06;
+    p.setXYZ(i, x, y, Math.sin(u * 6.0 + v * 3.0) * 0.08 * u);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+const tailFinMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  uniforms: { uTime: uShared.uTime, uMoonColor: uShared.uMoonColor, uOrbPos: uShared.uOrbPos, uOrbColor: uShared.uOrbColor },
+  vertexShader: `
+    uniform float uTime; varying vec2 vUv; varying vec3 vWp;
+    void main(){
+      vUv = uv;
+      vec3 pos = position;
+      pos.z += sin(uv.x * 7.0 - uTime * 6.5) * 0.22 * uv.x;
+      vec4 wp = modelMatrix * vec4(pos, 1.0);
+      vWp = wp.xyz;
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    uniform vec3 uMoonColor; uniform vec3 uOrbPos; uniform vec3 uOrbColor;
+    varying vec2 vUv; varying vec3 vWp;
+    void main(){
+      float rays = 0.78 + 0.22 * sin(vUv.y * 42.0);
+      float edgeFade = smoothstep(0.0, 0.12, vUv.x) * (1.0 - smoothstep(0.78, 1.0, vUv.x));
+      vec3 col = mix(vec3(0.92, 0.96, 1.0), vec3(0.55, 0.88, 0.98), vUv.x);
+      float dOrb = length(uOrbPos - vWp);
+      col += uOrbColor * (1.1 / (1.0 + 0.015 * dOrb * dOrb));
+      gl_FragColor = vec4(col * uMoonColor * 1.15, edgeFade * rays * 0.78);
+    }
+  `
+});
+const tailFinMesh = new THREE.Mesh(createTailFinGeo(), tailFinMat);
+tailFinMesh.frustumCulled = false;
+scene.add(tailFinMesh);
+
+const dummyObj = new THREE.Object3D();
+function updateFinsAndTail(t) {
+  for (let k = 0; k < FIN_COUNT; k++) {
+    const s = lerp(0.06, 0.92, k / (FIN_COUNT - 1));
+    const idx = Math.min(SEG_U, Math.round(s * SEG_U));
+    const fr = spineFrames[idx];
+    // Taller behind neck (0.14) and lumbar (0.58)
+    const hNeck = Math.exp(-Math.pow((s - 0.15) / 0.09, 2.0)) * 0.95;
+    const hLumbar = Math.exp(-Math.pow((s - 0.58) / 0.12, 2.0)) * 0.80;
+    const h = (0.35 + hNeck + hLumbar) * lerp(1.0, 0.45, s);
+
+    dummyObj.position.copy(fr.pos).addScaledVector(fr.norm, fr.radius * 0.88);
+    const m = new THREE.Matrix4().makeBasis(fr.tan, fr.norm, fr.binorm);
+    dummyObj.quaternion.setFromRotationMatrix(m);
+    // Lagged phase sway
+    const sway = Math.sin(s * 14.0 - t * 4.2 - 0.65) * 0.28;
+    dummyObj.rotateX(sway);
+    dummyObj.scale.set(1.0, h, 1.0);
+    dummyObj.updateMatrix();
+    dorsalFins.setMatrixAt(k, dummyObj.matrix);
+  }
+  dorsalFins.instanceMatrix.needsUpdate = true;
+
+  // Tail fin at s = 1.0
+  const tailFr = spineFrames[SEG_U];
+  tailFinMesh.position.copy(tailFr.pos);
+  // Tail geometry extends along -X, so basis X = tan (forward), Y = norm, Z = binorm
+  const tm = new THREE.Matrix4().makeBasis(tailFr.tan, tailFr.norm, tailFr.binorm);
+  tailFinMesh.quaternion.setFromRotationMatrix(tm);
+}
+
+// ============================================================================
+// 10. DRAGON HEAD (高规格多部件雕塑: 颅骨/驼额/可动下颌/牙舌/金眼/鹿角/动态须/狮鬃)
+// ============================================================================
+const headGroup = new THREE.Group();
+scene.add(headGroup);
+
+const headBoneMat = new THREE.ShaderMaterial({
+  uniforms: {
+    uMoonDir: uShared.uMoonDir, uMoonColor: uShared.uMoonColor,
+    uOrbPos: uShared.uOrbPos, uOrbColor: uShared.uOrbColor
+  },
+  vertexShader: `
+    varying vec3 vN; varying vec3 vWp;
+    void main(){
+      vN = normalize(mat3(modelMatrix) * normal);
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vWp = wp.xyz;
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    uniform vec3 uMoonDir; uniform vec3 uMoonColor;
+    uniform vec3 uOrbPos; uniform vec3 uOrbColor;
+    varying vec3 vN; varying vec3 vWp;
+    void main(){
+      vec3 N = normalize(vN);
+      vec3 V = normalize(cameraPosition - vWp);
+      float diffM = max(dot(N, normalize(uMoonDir)), 0.0);
+      vec3 H = normalize(normalize(uMoonDir) + V);
+      float spec = pow(max(dot(N, H), 0.0), 80.0) * 0.7;
+      vec3 toO = uOrbPos - vWp;
+      float dO = length(toO);
+      float att = 1.0 / (1.0 + 0.008 * dO * dO);
+      float diffO = max(dot(N, normalize(toO)), 0.0);
+      float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0) * 0.8;
+      vec3 albedo = vec3(0.94, 0.96, 1.0);
+      vec3 col = albedo * (uMoonColor * (diffM * 0.8 + 0.18) + uOrbColor * diffO * att * 2.5);
+      col += uMoonColor * (spec + rim * 0.85) + uOrbColor * pow(max(dot(N, normalize(normalize(toO)+V)),0.0), 64.0) * att * 1.4;
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `
+});
+
+// Helper to build tapered sculpted segment
+function createSculptedGeo(len, rStart, rEnd, rxScale, ryScale, bulgeFn) {
+  const geo = new THREE.CylinderGeometry(rEnd, rStart, len, 20, 16, false);
+  geo.rotateZ(-Math.PI / 2); // Align along +X (0..len)
+  geo.translate(len * 0.5, 0, 0);
+  const p = geo.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    let x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+    const t = clamp(x / len, 0, 1);
+    const b = bulgeFn ? bulgeFn(t, y, z) : { sx: 1, sy: 1, dy: 0 };
+    p.setXYZ(i, x, y * ryScale * b.sy + b.dy, z * rxScale * b.sx);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+// 1) Cranium + Camel Forehead + Snout + Nose Bridge
+const craniumGeo = createSculptedGeo(1.15, 0.58, 0.46, 0.92, 0.85, (t, y) => ({
+  sx: 1.0 + 0.16 * Math.sin(t * Math.PI),
+  sy: 1.0 + 0.25 * Math.sin(t * Math.PI),
+  dy: 0.16 * Math.exp(-Math.pow((t - 0.55) * 3.2, 2.0)) // Camel-like forehead bulge
+}));
+const craniumMesh = new THREE.Mesh(craniumGeo, headBoneMat);
+craniumMesh.position.set(-0.2, 0.05, 0);
+headGroup.add(craniumMesh);
+
+// Upper Snout (square & elongated)
+const upperSnoutGeo = createSculptedGeo(1.45, 0.42, 0.24, 0.82, 0.56, (t, y) => ({
+  sx: 1.0 - 0.12 * Math.sin(t * Math.PI * 0.7),
+  sy: y > 0 ? 1.05 : 0.65,
+  dy: 0.10 * Math.exp(-Math.pow((t - 0.88) * 6.0, 2.0)) // Nose tip ridge
+}));
+const upperSnout = new THREE.Mesh(upperSnoutGeo, headBoneMat);
+upperSnout.position.set(0.65, 0.04, 0);
+headGroup.add(upperSnout);
+
+// Nose Tip & Nostrils
+for (const side of [-1, 1]) {
+  const nostril = new THREE.Mesh(new THREE.SphereGeometry(0.085, 12, 10), headBoneMat);
+  nostril.scale.set(1.4, 0.9, 0.9);
+  nostril.position.set(2.02, 0.14, side * 0.13);
+  headGroup.add(nostril);
+  // Ox-like Ears
+  const earGeo = createSculptedGeo(0.55, 0.14, 0.03, 0.75, 0.45);
+  const ear = new THREE.Mesh(earGeo, headBoneMat);
+  ear.position.set(0.02, 0.28, side * 0.44);
+  ear.rotation.set(0, side * 2.25, 0.35);
+  headGroup.add(ear);
+  // Brow Ridge
+  const brow = new THREE.Mesh(createSculptedGeo(0.55, 0.10, 0.06, 0.8, 0.7), headBoneMat);
+  brow.position.set(0.32, 0.34, side * 0.34);
+  brow.rotation.y = side * -0.18;
+  brow.rotation.z = -0.12;
+  headGroup.add(brow);
+}
+
+// 2) Articulated Lower Jaw + Oral Cavity + Red Tongue + Teeth
+const jawPivot = new THREE.Group();
+jawPivot.position.set(0.45, -0.18, 0);
+headGroup.add(jawPivot);
+
+const lowerJawGeo = createSculptedGeo(1.50, 0.34, 0.18, 0.76, 0.46, (t, y) => ({
+  sx: 1.0, sy: y < 0 ? 1.0 : 0.4, dy: -0.04 * Math.sin(t * Math.PI)
+}));
+const lowerJawMesh = new THREE.Mesh(lowerJawGeo, headBoneMat);
+jawPivot.add(lowerJawMesh);
+
+const palateMat = new THREE.MeshBasicMaterial({ color: 0x1a0810 });
+const palateMesh = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.08, 0.32), palateMat);
+palateMesh.position.set(1.15, -0.05, 0);
+headGroup.add(palateMesh);
+
+const tongueMat = new THREE.MeshBasicMaterial({ color: 0x8f2430 });
+const tongueMesh = new THREE.Mesh(createSculptedGeo(0.95, 0.12, 0.04, 1.3, 0.35), tongueMat);
+tongueMesh.position.set(0.35, 0.04, 0);
+jawPivot.add(tongueMesh);
+
+// Teeth (upper & lower rows, strictly inside gumline)
+const toothGeo = new THREE.ConeGeometry(0.032, 0.14, 8);
+const toothMat = new THREE.MeshBasicMaterial({ color: 0xf8fbff });
+const upperTeethGroup = new THREE.Group();
+const lowerTeethGroup = new THREE.Group();
+for (let k = 0; k < 6; k++) {
+  const tx = 0.78 + k * 0.20;
+  const tz = lerp(0.24, 0.14, k / 5);
+  for (const side of [-1, 1]) {
+    const ut = new THREE.Mesh(toothGeo, toothMat);
+    ut.rotation.x = Math.PI;
+    ut.position.set(tx, -0.05, side * tz);
+    upperTeethGroup.add(ut);
+
+    const lt = new THREE.Mesh(toothGeo, toothMat);
+    lt.position.set(tx - 0.42, 0.06, side * (tz * 0.88));
+    lowerTeethGroup.add(lt);
+  }
+}
+headGroup.add(upperTeethGroup);
+jawPivot.add(lowerTeethGroup);
+
+// 3) Dragon Eyes: Golden Iris + Vertical Slit Pupil + Eyelids
+const eyeMat = new THREE.ShaderMaterial({
+  uniforms: { uTime: uShared.uTime },
+  vertexShader: `varying vec3 vL; varying vec3 vN; void main(){ vL=normalize(position); vN=normalize(normalMatrix*normal); gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+  fragmentShader: `
+    varying vec3 vL; varying vec3 vN;
+    void main(){
+      // Vertical slit pupil oriented along local X/Y
+      float slit = smoothstep(0.09, 0.15, abs(vL.x)) + smoothstep(0.55, 0.72, abs(vL.y));
+      slit = clamp(slit, 0.0, 1.0);
+      vec3 iris = mix(vec3(1.5, 0.88, 0.15), vec3(2.2, 1.65, 0.45), smoothstep(0.2, 0.8, length(vL.xy)));
+      vec3 col = mix(vec3(0.02, 0.01, 0.01), iris, slit);
+      // Specular cornea dot
+      float spec = smoothstep(0.92, 0.98, dot(normalize(vN), normalize(vec3(0.4, 0.6, 0.7))));
+      col += vec3(1.8) * spec;
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `
+});
+for (const side of [-1, 1]) {
+  const eye = new THREE.Mesh(new THREE.SphereGeometry(0.145, 20, 16), eyeMat);
+  eye.position.set(0.54, 0.20, side * 0.36);
+  eye.rotation.y = side * Math.PI * 0.45;
+  headGroup.add(eye);
+}
+
+// 4) Antlers (鹿角: Main beam + 3 tines, ringed base, pale-gold jade translucent)
+const antlerMat = new THREE.ShaderMaterial({
+  transparent: true,
+  uniforms: { uMoonDir: uShared.uMoonDir, uOrbPos: uShared.uOrbPos, uOrbColor: uShared.uOrbColor },
+  vertexShader: `
+    varying vec3 vN; varying vec3 vWp; varying vec2 vUv;
+    void main(){ vUv=uv; vN=normalize(mat3(modelMatrix)*normal); vec4 wp=modelMatrix*vec4(position,1.0); vWp=wp.xyz; gl_Position=projectionMatrix*viewMatrix*wp; }
+  `,
+  fragmentShader: `
+    uniform vec3 uMoonDir; uniform vec3 uOrbPos; uniform vec3 uOrbColor;
+    varying vec3 vN; varying vec3 vWp; varying vec2 vUv;
+    void main(){
+      vec3 N = normalize(vN); vec3 V = normalize(cameraPosition - vWp);
+      float rings = 1.0 - smoothstep(0.0, 0.25, vUv.x) * 0.22 * (0.5 + 0.5 * sin(vUv.x * 95.0));
+      float wrap = max(0.0, (dot(N, normalize(uMoonDir)) + 0.6) / 1.6);
+      float rim = pow(1.0 - max(dot(N, V), 0.0), 2.4);
+      vec3 jade = vec3(0.96, 0.88, 0.66) * rings;
+      vec3 toO = uOrbPos - vWp; float att = 1.0 / (1.0 + 0.01 * dot(toO, toO));
+      vec3 col = jade * (0.45 + wrap * 0.75) + uOrbColor * att * 1.4 + vec3(1.0, 0.94, 0.78) * rim * 0.75;
+      gl_FragColor = vec4(col, 0.90);
+    }
+  `
+});
+
+function buildTaperedCurveTube(pts, r0, r1, segs = 22) {
+  const curve = new THREE.CatmullRomCurve3(pts);
+  const radSegs = 10;
+  const geo = new THREE.TubeGeometry(curve, segs, 1.0, radSegs, false);
+  const p = geo.attributes.position;
+  for (let i = 0; i <= segs; i++) {
+    const t = i / segs;
+    const c = curve.getPoint(t);
+    const r = lerp(r0, r1, t);
+    for (let j = 0; j <= radSegs; j++) {
+      const idx = i * (radSegs + 1) + j;
+      const vx = (p.getX(idx) - c.x) * r + c.x;
+      const vy = (p.getY(idx) - c.y) * r + c.y;
+      const vz = (p.getZ(idx) - c.z) * r + c.z;
+      p.setXYZ(idx, vx, vy, vz);
+    }
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+for (const side of [-1, 1]) {
+  const antlerGrp = new THREE.Group();
+  antlerGrp.position.set(0.10, 0.42, side * 0.24);
+  const mainPts = [
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Vector3(-0.35, 0.45, side * 0.22),
+    new THREE.Vector3(-0.85, 0.95, side * 0.42),
+    new THREE.Vector3(-1.45, 1.38, side * 0.50),
+    new THREE.Vector3(-1.95, 1.68, side * 0.42)
+  ];
+  antlerGrp.add(new THREE.Mesh(buildTaperedCurveTube(mainPts, 0.095, 0.022, 24), antlerMat));
+  // 3 tines
+  const tine1 = [mainPts[1], new THREE.Vector3(-0.15, 0.92, side * 0.35), new THREE.Vector3(0.05, 1.25, side * 0.38)];
+  const tine2 = [mainPts[2], new THREE.Vector3(-0.72, 1.48, side * 0.62), new THREE.Vector3(-0.58, 1.82, side * 0.68)];
+  const tine3 = [mainPts[3], new THREE.Vector3(-1.32, 1.85, side * 0.66), new THREE.Vector3(-1.18, 2.12, side * 0.72)];
+  antlerGrp.add(new THREE.Mesh(buildTaperedCurveTube(tine1, 0.045, 0.012, 12), antlerMat));
+  antlerGrp.add(new THREE.Mesh(buildTaperedCurveTube(tine2, 0.042, 0.012, 12), antlerMat));
+  antlerGrp.add(new THREE.Mesh(buildTaperedCurveTube(tine3, 0.036, 0.010, 12), antlerMat));
+  headGroup.add(antlerGrp);
+}
+
+// 5) Dynamic Spring-Damped Whiskers (鼻端 3m 长须 + 下颌短须 + 眉须)
+const WHISKER_SEGS = 28;
+function createDynamicWhisker(len, r0, r1) {
+  const geo = new THREE.CylinderGeometry(r1, r0, len, 8, WHISKER_SEGS, false);
+  geo.rotateZ(Math.PI / 2); // Extend along -X initially
+  geo.translate(-len * 0.5, 0, 0);
+  const basePos = new Float32Array(geo.attributes.position.array);
+  const mesh = new THREE.Mesh(geo, headBoneMat);
+  mesh.userData = { basePos, len };
+  return mesh;
+}
+
+const longWhiskers = [];
+const browWhiskers = [];
+const chinWhiskers = [];
+for (const side of [-1, 1]) {
+  const lw = createDynamicWhisker(3.1, 0.042, 0.004);
+  lw.position.set(1.98, 0.04, side * 0.21);
+  headGroup.add(lw);
+  longWhiskers.push({ mesh: lw, side, len: 3.1 });
+
+  const bw = createDynamicWhisker(1.5, 0.032, 0.004);
+  bw.position.set(0.55, 0.36, side * 0.35);
+  headGroup.add(bw);
+  browWhiskers.push({ mesh: bw, side, len: 1.5 });
+
+  const cw = createDynamicWhisker(0.85, 0.025, 0.004);
+  cw.position.set(1.32, -0.08, side * 0.14);
+  jawPivot.add(cw);
+  chinWhiskers.push({ mesh: cw, side, len: 0.85 });
+}
+
+function updateWhiskerMesh(wObj, t, ampScale, freq) {
+  const { mesh, side, len } = wObj;
+  const pos = mesh.geometry.attributes.position;
+  const base = mesh.userData.basePos;
+  for (let i = 0; i < pos.count; i++) {
+    const bx = base[i * 3];
+    const by = base[i * 3 + 1];
+    const bz = base[i * 3 + 2];
+    const s = clamp(-bx / len, 0, 1); // 0 at root -> 1 at tip
+    // Spring-damped traveling curl wave (100% deterministic function of t)
+    const phase = s * 7.5 - t * freq;
+    const damp = Math.pow(s, 1.35) * ampScale;
+    const curlY = Math.sin(phase) * damp * 0.65 + Math.sin(s * 3.14) * 0.25 * s;
+    const curlZ = side * (0.35 * s + Math.cos(phase * 0.85 + 0.4) * damp * 0.85);
+    pos.setXYZ(i, bx, by + curlY, bz + curlZ);
+  }
+  pos.needsUpdate = true;
+}
+
+// 6) Lion Mane (后脑与颈后多层半透明狮鬃, Alpha 噪点边缘, 白色带浅青尖)
+const maneMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  uniforms: { uTime: uShared.uTime, uMoonColor: uShared.uMoonColor, uOrbPos: uShared.uOrbPos, uOrbColor: uShared.uOrbColor },
+  vertexShader: `
+    uniform float uTime; varying vec2 vUv; varying vec3 vWp;
+    void main(){
+      vUv = uv;
+      vec3 pos = position;
+      pos.z += sin(uv.y * 8.0 - uTime * 5.2 + pos.x * 2.0) * 0.14 * uv.y;
+      vec4 wp = modelMatrix * instanceMatrix * vec4(pos, 1.0);
+      vWp = wp.xyz;
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    ${GLSL_COMMON}
+    uniform vec3 uMoonColor; uniform vec3 uOrbPos; uniform vec3 uOrbColor;
+    varying vec2 vUv; varying vec3 vWp;
+    void main(){
+      float strand = noise2D(vec2(vUv.x * 16.0, vUv.y * 3.5));
+      float tip = smoothstep(0.25, 1.0, vUv.y);
+      float alpha = smoothstep(0.15, 0.55, strand + (1.0 - tip) * 0.55) * (1.0 - smoothstep(0.75, 1.0, vUv.y)) * smoothstep(0.0, 0.12, vUv.x) * smoothstep(1.0, 0.88, vUv.x);
+      if (alpha < 0.04) discard;
+      vec3 col = mix(vec3(0.96, 0.98, 1.0), vec3(0.55, 0.86, 0.98), tip);
+      float dO = length(uOrbPos - vWp);
+      col += uOrbColor * (0.9 / (1.0 + 0.015 * dO * dO));
+      gl_FragColor = vec4(col * uMoonColor * 1.1, alpha * 0.82);
+    }
+  `
+});
+const maneGeo = new THREE.PlaneGeometry(0.45, 1.15, 2, 5);
+maneGeo.translate(0, 0.55, 0);
+const MANE_COUNT = 42;
+const maneInst = new THREE.InstancedMesh(maneGeo, maneMat, MANE_COUNT);
+maneInst.frustumCulled = false;
+headGroup.add(maneInst);
+
+for (let i = 0; i < MANE_COUNT; i++) {
+  const ring = i < 22 ? 0 : 1;
+  const idxInRing = ring === 0 ? i : i - 22;
+  const totalInRing = ring === 0 ? 22 : 20;
+  const ang = (idxInRing / totalInRing) * Math.PI * 2.0;
+  dummyObj.position.set(-0.15 - ring * 0.35, Math.sin(ang) * 0.45, Math.cos(ang) * 0.45);
+  dummyObj.rotation.set(0, 0, Math.PI * 0.58 + ring * 0.08);
+  dummyObj.rotateX(ang);
+  dummyObj.scale.set(1.0, 0.95 + (i % 3) * 0.18, 1.0);
+  dummyObj.updateMatrix();
+  maneInst.setMatrixAt(i, dummyObj.matrix);
+}
+maneInst.instanceMatrix.needsUpdate = true;
+
+function updateHead(t, pearlPos) {
+  const fr0 = spineFrames[0];
+  headGroup.position.copy(fr0.pos);
+  // Base orientation from spine
+  const baseMat = new THREE.Matrix4().makeBasis(fr0.tan, fr0.norm, fr0.binorm);
+  const baseQ = new THREE.Quaternion().setFromRotationMatrix(baseMat);
+
+  // Subtle gaze tracking toward the Pearl
+  const toPearl = pearlPos.clone().sub(fr0.pos).normalize();
+  const targetMat = new THREE.Matrix4().lookAt(new THREE.Vector3(), toPearl, fr0.norm);
+  // lookAt aligns -Z, our head aligns +X, so rotate -90 deg around Y
+  const aimQ = new THREE.Quaternion().setFromRotationMatrix(targetMat)
+    .multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 2));
+
+  const gazeWeight = lerp(0.35, 0.65, smoothstep(16.5, 20.0, t) * (1.0 - smoothstep(23.5, 25.0, t)));
+  baseQ.slerp(aimQ, gazeWeight);
+  headGroup.quaternion.copy(baseQ);
+
+  // Jaw opening during roar (t = 18.2 .. 23.8)
+  const roarOpen = smoothstep(18.2, 19.4, t) * (1.0 - smoothstep(22.4, 23.8, t));
+  jawPivot.rotation.z = -roarOpen * 0.56;
+  const teethVis = roarOpen > 0.03;
+  upperTeethGroup.visible = teethVis;
+  lowerTeethGroup.visible = teethVis;
+
+  // Dynamic whiskers
+  for (const w of longWhiskers) updateWhiskerMesh(w, t, 0.45 + roarOpen * 0.25, 4.8);
+  for (const w of browWhiskers) updateWhiskerMesh(w, t, 0.25, 5.4);
+  for (const w of chinWhiskers) updateWhiskerMesh(w, t, 0.18, 6.0);
+}
+
+// ============================================================================
+// 11. FOUR LIMBS & EAGLE CLAWS (30% & 70% 躯干, 3段关节, 4趾+1距弯曲鹰爪)
+// ============================================================================
+const talonMat = new THREE.ShaderMaterial({
+  uniforms: { uMoonDir: uShared.uMoonDir, uMoonColor: uShared.uMoonColor, uOrbPos: uShared.uOrbPos, uOrbColor: uShared.uOrbColor },
+  vertexShader: `varying vec3 vN; varying vec3 vWp; void main(){ vN=normalize(mat3(modelMatrix)*normal); vec4 wp=modelMatrix*vec4(position,1.0); vWp=wp.xyz; gl_Position=projectionMatrix*viewMatrix*wp; }`,
+  fragmentShader: `
+    uniform vec3 uMoonDir; uniform vec3 uMoonColor; uniform vec3 uOrbPos; uniform vec3 uOrbColor;
+    varying vec3 vN; varying vec3 vWp;
+    void main(){
+      vec3 N=normalize(vN); vec3 V=normalize(cameraPosition-vWp);
+      float dm=max(dot(N,normalize(uMoonDir)),0.0);
+      vec3 toO=uOrbPos-vWp; float att=1.0/(1.0+0.01*dot(toO,toO));
+      float rim=pow(1.0-max(dot(N,V),0.0),2.6);
+      vec3 col=vec3(0.92,0.78,0.48)*(uMoonColor*(dm*0.8+0.25)+uOrbColor*att*2.2)+vec3(1.0,0.9,0.65)*rim*0.6;
+      gl_FragColor=vec4(col,1.0);
+    }
+  `
+});
+
+function createLimb() {
+  const root = new THREE.Group();
+  // Seamless scale collar at torso junction
+  const collar = new THREE.Mesh(new THREE.SphereGeometry(0.42, 14, 12), dragonBodyMat);
+  collar.scale.set(1.2, 0.9, 0.9);
+  root.add(collar);
+
+  const upper = new THREE.Mesh(createSculptedGeo(1.15, 0.34, 0.22, 0.9, 0.9), headBoneMat);
+  root.add(upper);
+
+  const forePivot = new THREE.Group();
+  forePivot.position.set(1.08, 0, 0);
+  upper.add(forePivot);
+  const fore = new THREE.Mesh(createSculptedGeo(1.05, 0.21, 0.14, 0.85, 0.85), headBoneMat);
+  forePivot.add(fore);
+
+  const footPivot = new THREE.Group();
+  footPivot.position.set(0.98, 0, 0);
+  forePivot.add(footPivot);
+  const palm = new THREE.Mesh(new THREE.SphereGeometry(0.16, 10, 8), headBoneMat);
+  palm.scale.set(1.3, 0.7, 1.1);
+  footPivot.add(palm);
+
+  const toes = [];
+  // 4 front toes + 1 rear dewclaw
+  const toeAngles = [-0.48, -0.16, 0.16, 0.48, Math.PI];
+  for (let i = 0; i < 5; i++) {
+    const isDew = i === 4;
+    const toeGrp = new THREE.Group();
+    toeGrp.rotation.y = toeAngles[i];
+    toeGrp.position.set(isDew ? -0.05 : 0.10, isDew ? 0.04 : 0, 0);
+    const segLen = isDew ? 0.18 : 0.32;
+    const toeSeg = new THREE.Mesh(createSculptedGeo(segLen, 0.055, 0.032, 1, 1), headBoneMat);
+    toeGrp.add(toeSeg);
+
+    // Curved tapered eagle talon
+    const talonPts = [
+      new THREE.Vector3(segLen * 0.9, 0, 0),
+      new THREE.Vector3(segLen + 0.12, -0.05, 0),
+      new THREE.Vector3(segLen + 0.18, -0.18, 0)
+    ];
+    const talon = new THREE.Mesh(buildTaperedCurveTube(talonPts, 0.034, 0.004, 10), talonMat);
+    toeGrp.add(talon);
+    footPivot.add(toeGrp);
+    toes.push(toeGrp);
+  }
+
+  scene.add(root);
+  return { root, upper, forePivot, footPivot, toes };
+}
+
+const limbs = [
+  { obj: createLimb(), s: 0.30, side: -1, phase: 0.0 },
+  { obj: createLimb(), s: 0.30, side:  1, phase: Math.PI },
+  { obj: createLimb(), s: 0.70, side: -1, phase: Math.PI * 0.7 },
+  { obj: createLimb(), s: 0.70, side:  1, phase: Math.PI * 1.7 }
+];
+
+function updateLimbs(t) {
+  for (const l of limbs) {
+    const fr = spineFrames[Math.round(l.s * SEG_U)];
+    const { root, upper, forePivot, footPivot, toes } = l.obj;
+    // Embed collar slightly inside torso so zero gap
+    root.position.copy(fr.pos)
+      .addScaledVector(fr.binorm, l.side * fr.radius * 0.72)
+      .addScaledVector(fr.norm, -fr.radius * 0.35);
+
+    const basis = new THREE.Matrix4().makeBasis(fr.tan, fr.norm, fr.binorm);
+    root.quaternion.setFromRotationMatrix(basis);
+
+    const stroke = Math.sin(t * 3.9 + l.phase);
+    const lift = Math.cos(t * 3.9 + l.phase);
+    upper.rotation.set(l.side * 0.45, -l.side * (1.25 + stroke * 0.35), -0.55 + lift * 0.18);
+    forePivot.rotation.set(0, l.side * (0.45 - stroke * 0.25), -0.65 - lift * 0.22);
+    footPivot.rotation.set(0, 0, -0.35 + stroke * 0.25);
+
+    const flex = 0.25 + 0.22 * (0.5 + 0.5 * stroke);
+    for (let i = 0; i < toes.length; i++) {
+      toes[i].rotation.z = i === 4 ? 0.2 : -flex;
+    }
+  }
+}
+
+// ============================================================================
+// 12. DETERMINISTIC GPU PARTICLE SYSTEMS (ICE CRYSTALS, BREACH DROPLETS, ROAR RING, DIVE VORTEX)
+// ============================================================================
+function createParticleSystem(count, size, colorVec, updateFn) {
+  const geo = new THREE.BufferGeometry();
+  const pos = new Float32Array(count * 3);
+  const alpha = new Float32Array(count);
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('aAlpha', new THREE.BufferAttribute(alpha, 1));
+  const mat = new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    uniforms: { uSize: { value: size }, uColor: { value: colorVec } },
+    vertexShader: `
+      attribute float aAlpha; uniform float uSize; varying float vA;
+      void main(){
+        vA = aAlpha;
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        gl_PointSize = uSize * (280.0 / max(-mv.z, 1.0));
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uColor; varying float vA;
+      void main(){
+        float d = length(gl_PointCoord - 0.5) * 2.0;
+        float c = smoothstep(1.0, 0.0, d);
+        gl_FragColor = vec4(uColor, c * vA);
+      }
+    `
+  });
+  const pts = new THREE.Points(geo, mat);
+  pts.frustumCulled = false;
+  scene.add(pts);
+  return { count, pos, alpha, geo, update: updateFn };
+}
+
+// 1) High-altitude twinkling ice crystals (always active, disturbed during roar)
+const iceParticles = createParticleSystem(420, 0.26, new THREE.Color(0.82, 0.92, 1.0), (sys, t, headPos, roar) => {
+  for (let i = 0; i < sys.count; i++) {
+    const seed = i * 13.37;
+    const rx = (Math.sin(seed * 1.1) * 0.5 + 0.5) * 56 - 28;
+    const ry = (Math.sin(seed * 2.3) * 0.5 + 0.5) * 22 + 1.5;
+    const rz = (Math.sin(seed * 3.7) * 0.5 + 0.5) * 44 - 24;
+    let x = rx + Math.sin(t * 0.4 + seed) * 1.2;
+    let y = ry + Math.cos(t * 0.3 + seed) * 0.6;
+    let z = rz + Math.sin(t * 0.35 + seed * 0.5) * 1.2;
+    // Roar shockwave push
+    if (roar > 0.01) {
+      const dx = x - headPos.x, dy = y - headPos.y, dz = z - headPos.z;
+      const dist = Math.sqrt(dx * dx + dy * dy + dz * dz) + 0.1;
+      if (dist < 10.0) {
+        const push = (1.0 - dist / 10.0) * roar * 1.8;
+        x += (dx / dist) * push; y += (dy / dist) * push; z += (dz / dist) * push;
+      }
+    }
+    sys.pos[i * 3] = x; sys.pos[i * 3 + 1] = y; sys.pos[i * 3 + 2] = z;
+    sys.alpha[i] = (0.35 + 0.65 * Math.pow(0.5 + 0.5 * Math.sin(t * 4.5 + seed), 3.0)) * 0.75;
+  }
+  sys.geo.attributes.position.needsUpdate = true;
+  sys.geo.attributes.aAlpha.needsUpdate = true;
+});
+
+// 2) Breach droplets & cloud mist sliding off scales (t = 2..9s)
+const breachParticles = createParticleSystem(280, 0.55, new THREE.Color(0.78, 0.88, 1.0), (sys, t) => {
+  const active = smoothstep(2.0, 3.5, t) * (1.0 - smoothstep(7.5, 9.5, t));
+  for (let i = 0; i < sys.count; i++) {
+    if (active < 0.01) { sys.alpha[i] = 0; continue; }
+    const s = (i % 40) / 40.0 * 0.45;
+    const fr = spineFrames[Math.round(s * SEG_U)];
+    const life = ((t * 1.4 + i * 0.17) % 1.0);
+    const ang = i * 2.399;
+    const spread = 0.6 + life * 1.8;
+    sys.pos[i * 3] = fr.pos.x + Math.cos(ang) * spread;
+    sys.pos[i * 3 + 1] = Math.max(0.1, fr.pos.y - life * life * 2.6);
+    sys.pos[i * 3 + 2] = fr.pos.z + Math.sin(ang) * spread;
+    sys.alpha[i] = active * (1.0 - life) * 0.65;
+  }
+  sys.geo.attributes.position.needsUpdate = true;
+  sys.geo.attributes.aAlpha.needsUpdate = true;
+});
+
+// 3) Dragon Roar expanding mist ring (t = 18.6..24s)
+const roarRingParticles = createParticleSystem(180, 0.75, new THREE.Color(0.86, 0.94, 1.0), (sys, t) => {
+  const active = smoothstep(18.6, 19.5, t) * (1.0 - smoothstep(22.8, 24.2, t));
+  const fr0 = spineFrames[0];
+  const mouthPos = fr0.pos.clone().addScaledVector(fr0.tan, 2.2);
+  for (let i = 0; i < sys.count; i++) {
+    if (active < 0.01) { sys.alpha[i] = 0; continue; }
+    const ringIdx = Math.floor(i / 60);
+    const life = ((t - 18.6 + ringIdx * 0.55) % 1.8) / 1.8;
+    const ang = (i % 60) / 60 * Math.PI * 2.0;
+    const rad = 0.35 + life * 3.8;
+    const fwdDist = life * 4.5;
+    const p = mouthPos.clone()
+      .addScaledVector(fr0.tan, fwdDist)
+      .addScaledVector(fr0.norm, Math.sin(ang) * rad)
+      .addScaledVector(fr0.binorm, Math.cos(ang) * rad);
+    sys.pos[i * 3] = p.x; sys.pos[i * 3 + 1] = p.y; sys.pos[i * 3 + 2] = p.z;
+    sys.alpha[i] = active * Math.sin(life * Math.PI) * 0.55;
+  }
+  sys.geo.attributes.position.needsUpdate = true;
+  sys.geo.attributes.aAlpha.needsUpdate = true;
+});
+
+// 4) Dive cloud vortex ring (t = 25.2..30s)
+const vortexParticles = createParticleSystem(260, 1.35, new THREE.Color(0.75, 0.85, 0.98), (sys, t) => {
+  const active = smoothstep(25.2, 26.2, t) * (1.0 - smoothstep(29.2, 30.0, t));
+  const cx = 28.0, cz = -3.5;
+  for (let i = 0; i < sys.count; i++) {
+    if (active < 0.01) { sys.alpha[i] = 0; continue; }
+    const ang = (i / sys.count) * Math.PI * 2.0 + t * 1.8 + (i % 5) * 0.3;
+    const rad = 2.4 + (i % 13) * 0.38 + (t - 25.5) * 0.45;
+    sys.pos[i * 3] = cx + Math.cos(ang) * rad;
+    sys.pos[i * 3 + 1] = 0.45 + Math.sin(ang * 2.0 + t * 3.0) * 0.35;
+    sys.pos[i * 3 + 2] = cz + Math.sin(ang) * rad;
+    sys.alpha[i] = active * 0.42;
+  }
+  sys.geo.attributes.position.needsUpdate = true;
+  sys.geo.attributes.aAlpha.needsUpdate = true;
+});
+
+// ============================================================================
+// 13. ONE-SHOT CINEMATIC CAMERA (0-30s)
+// ============================================================================
+function updateCamera(t, pearlPos) {
+  const headPos = spineFrames[0].pos;
+  const neckPos = spineFrames[15].pos;
+  const midPos = spineFrames[Math.round(SEG_U * 0.40)].pos;
+  const tailPos = spineFrames[SEG_U].pos;
+
+  const camPos = new THREE.Vector3();
+  const lookAtPos = new THREE.Vector3();
+
+  // Act 1 (0..8s): Low angle skimming cloud surface, watching breach on left -> up-right
+  const pos1 = new THREE.Vector3(-4.0 + t * 0.9, 2.2 + smoothstep(3.0, 8.0, t) * 4.5, 16.5 - t * 0.3);
+  const look1 = new THREE.Vector3(lerp(-6.0, headPos.x * 0.7, smoothstep(1.5, 6.5, t)), lerp(0.5, headPos.y * 0.85, smoothstep(2.0, 7.5, t)), lerp(2.0, headPos.z, smoothstep(2.0, 7.5, t)));
+
+  // Act 2 (8..16s): Pull back to grand wide shot, orbiting half-circle keeping full 60m dragon in frame
+  const w2 = smoothstep(8.0, 16.0, t);
+  const orbitAng = lerp(0.4, 2.55, w2);
+  const pos2 = new THREE.Vector3(midPos.x + Math.cos(orbitAng) * 32.0, 14.5 + Math.sin(w2 * Math.PI) * 4.0, midPos.z + Math.sin(orbitAng) * 32.0);
+  const look2 = midPos.clone().lerp(pearlPos, 0.22);
+
+  // Act 3 (16..24s): Smooth push-in to medium close-up of dragon head, flying alongside
+  const fwd = headPos.clone().sub(neckPos).normalize();
+  const right = new THREE.Vector3().crossVectors(fwd, new THREE.Vector3(0, 1, 0)).normalize();
+  const pos3 = headPos.clone().addScaledVector(fwd, 4.6).addScaledVector(right, 3.6).add(new THREE.Vector3(0, 0.9, 0));
+  const look3 = headPos.clone().addScaledVector(fwd, 0.5).lerp(pearlPos, 0.14);
+
+  // Act 4 (24..30s): Watch dive into cloud vortex + tail arc, then pan up to full moon
+  const w4 = smoothstep(24.0, 27.6, t);
+  const panUp = smoothstep(27.6, 30.0, t);
+  const diveCenter = new THREE.Vector3(28.0, 0.4, -3.5);
+  const pos4 = new THREE.Vector3(lerp(pos3.x, 8.5, w4), lerp(pos3.y, 7.5, w4) - panUp * 1.2, lerp(pos3.z, 13.5, w4));
+  const moonTarget = pos4.clone().addScaledVector(uShared.uMoonDir.value, 45.0);
+  const look4 = tailPos.clone().lerp(diveCenter, 0.55).lerp(moonTarget, panUp);
+
+  // Seamless one-shot cross-blends across acts
+  const b12 = smoothstep(7.2, 9.2, t);
+  const b23 = smoothstep(15.2, 17.6, t);
+  const b34 = smoothstep(23.2, 25.0, t);
+
+  camPos.copy(pos1).lerp(pos2, b12).lerp(pos3, b23).lerp(pos4, b34);
+  lookAtPos.copy(look1).lerp(look2, b12).lerp(look3, b23).lerp(look4, b34);
+
+  camera.position.copy(camPos);
+  camera.lookAt(lookAtPos);
+}
+
+// ============================================================================
+// 14. WEB AUDIO SYNTHESIS (WIND, CLOUD RUMBLE, PEARL CHIMES, DRAGON ROAR)
+// ============================================================================
+let audioCtx = null;
+let masterGain = null;
+let isMuted = false;
+let audioStarted = false;
+let windFilter = null;
+let windGain = null;
+let rumbleGain = null;
+let roarFired = false;
+let chimeStep = 0;
+
+function initAudio() {
+  if (audioStarted) return;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  audioCtx = new AC();
+  masterGain = audioCtx.createGain();
+  masterGain.gain.value = isMuted ? 0.0 : 0.72;
+  masterGain.connect(audioCtx.destination);
+
+  // Pink/white noise buffer for wind & cloud rumble
+  const bufSize = audioCtx.sampleRate * 3;
+  const noiseBuf = audioCtx.createBuffer(1, bufSize, audioCtx.sampleRate);
+  const data = noiseBuf.getChannelData(0);
+  let b0 = 0, b1 = 0, b2 = 0;
+  for (let i = 0; i < bufSize; i++) {
+    const white = Math.random() * 2 - 1;
+    b0 = 0.997 * b0 + white * 0.029;
+    b1 = 0.985 * b1 + white * 0.032;
+    b2 = 0.950 * b2 + white * 0.048;
+    data[i] = (b0 + b1 + b2 + white * 0.18) * 0.45;
+  }
+
+  // Wind layer
+  const windSrc = audioCtx.createBufferSource();
+  windSrc.buffer = noiseBuf; windSrc.loop = true;
+  windFilter = audioCtx.createBiquadFilter();
+  windFilter.type = 'bandpass'; windFilter.frequency.value = 340; windFilter.Q.value = 1.2;
+  windGain = audioCtx.createGain(); windGain.gain.value = 0.14;
+  windSrc.connect(windFilter).connect(windGain).connect(masterGain);
+  windSrc.start();
+
+  // Cloud sea sub-bass rumble
+  const rumbleSrc = audioCtx.createBufferSource();
+  rumbleSrc.buffer = noiseBuf; rumbleSrc.loop = true;
+  const rumbleFilter = audioCtx.createBiquadFilter();
+  rumbleFilter.type = 'lowpass'; rumbleFilter.frequency.value = 95;
+  rumbleGain = audioCtx.createGain(); rumbleGain.gain.value = 0.25;
+  rumbleSrc.connect(rumbleFilter).connect(rumbleGain).connect(masterGain);
+  rumbleSrc.start();
+
+  audioStarted = true;
+}
+
+function triggerPearlChime(freq) {
+  if (!audioCtx || isMuted) return;
+  const now = audioCtx.currentTime;
+  const g = audioCtx.createGain();
+  g.gain.setValueAtTime(0.001, now);
+  g.gain.exponentialRampToValueAtTime(0.11, now + 0.04);
+  g.gain.exponentialRampToValueAtTime(0.0008, now + 2.4);
+  g.connect(masterGain);
+  for (const mult of [1, 2.0, 3.02]) {
+    const osc = audioCtx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freq * mult, now);
+    const og = audioCtx.createGain();
+    og.gain.value = 1.0 / (mult * mult);
+    osc.connect(og).connect(g);
+    osc.start(now); osc.stop(now + 2.5);
+  }
+}
+
+function triggerDragonRoar() {
+  if (!audioCtx || isMuted) return;
+  const now = audioCtx.currentTime;
+  // Simple feedback delay reverb
+  const delay = audioCtx.createDelay(); delay.delayTime.value = 0.24;
+  const fb = audioCtx.createGain(); fb.gain.value = 0.42;
+  delay.connect(fb).connect(delay);
+  delay.connect(masterGain);
+
+  const roarBus = audioCtx.createGain();
+  roarBus.gain.setValueAtTime(0.001, now);
+  roarBus.gain.linearRampToValueAtTime(0.45, now + 0.55);
+  roarBus.gain.exponentialRampToValueAtTime(0.002, now + 4.4);
+  roarBus.connect(masterGain);
+  roarBus.connect(delay);
+
+  // Fundamental + rising harmonic overtones
+  for (const [f0, fPeak, fEnd, amp] of [[68, 118, 54, 0.6], [136, 236, 108, 0.35], [272, 490, 210, 0.18]]) {
+    const osc = audioCtx.createOscillator();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(f0, now);
+    osc.frequency.exponentialRampToValueAtTime(fPeak, now + 1.1);
+    osc.frequency.exponentialRampToValueAtTime(fEnd, now + 4.2);
+    const lp = audioCtx.createBiquadFilter();
+    lp.type = 'lowpass'; lp.frequency.value = 650;
+    const og = audioCtx.createGain(); og.gain.value = amp;
+    osc.connect(lp).connect(og).connect(roarBus);
+    osc.start(now); osc.stop(now + 4.5);
+  }
+}
+
+function updateAudio(t) {
+  if (!audioStarted || !audioCtx) return;
+  const tailFade = 1.0 - smoothstep(28.0, 30.0, t);
+  const windAmt = (0.14 + 0.18 * smoothstep(6.0, 15.0, t)) * (0.4 + 0.6 * tailFade);
+  windGain.gain.setTargetAtTime(windAmt, audioCtx.currentTime, 0.1);
+  windFilter.frequency.setTargetAtTime(280 + smoothstep(6.0, 16.0, t) * 420, audioCtx.currentTime, 0.1);
+
+  const rumbleAmt = (smoothstep(0.0, 3.0, t) * (1.0 - smoothstep(6.0, 9.5, t)) * 0.35 +
+                     smoothstep(25.0, 26.8, t) * 0.40) * tailFade;
+  rumbleGain.gain.setTargetAtTime(rumbleAmt, audioCtx.currentTime, 0.1);
+
+  if (t > 8.5 && t < 16.0 && Math.floor((t - 8.5) / 1.8) > chimeStep) {
+    chimeStep = Math.floor((t - 8.5) / 1.8);
+    const notes = [880, 1046.5, 1174.6, 1318.5];
+    triggerPearlChime(notes[chimeStep % notes.length]);
+  }
+  if (t >= 18.6 && t < 19.5 && !roarFired) {
+    roarFired = true;
+    triggerDragonRoar();
+  }
+}
+
+// ============================================================================
+// 15. FRAME EVALUATION & RENDER LOOP
+// ============================================================================
+function renderAtTime(t) {
+  uShared.uTime.value = t;
+
+  // Update spine & body geometry
+  updateSpineAndBody(t);
+  updateFinsAndTail(t);
+  updateLimbs(t);
+
+  const pearlPos = getPearlPosition(t, new THREE.Vector3());
+  pearlGroup.position.copy(pearlPos);
+  uShared.uOrbPos.value.copy(pearlPos);
+
+  updateHead(t, pearlPos);
+
+  const roar = smoothstep(18.5, 19.6, t) * (1.0 - smoothstep(22.4, 23.8, t));
+  uShared.uRoar.value = roar;
+
+  // Cloud ridge under dragon (0..3.5s)
+  const ridgeStr = smoothstep(0.2, 1.2, t) * (1.0 - smoothstep(2.6, 4.2, t));
+  cloudBaseMat.uniforms.uRidgePos.value.copy(spineFrames[12].pos);
+  cloudBaseMat.uniforms.uRidgeStrength.value = ridgeStr;
+
+  // Dive wake vortex & tail trail (25.2..29.5s)
+  uShared.uWakePos.value.set(28.0, 0, -3.5);
+  uShared.uWakeStrength.value = smoothstep(25.4, 26.4, t) * (1.0 - smoothstep(28.8, 30.0, t));
+  uShared.uTrailPos.value.copy(spineFrames[SEG_U].pos);
+  uShared.uTrailStrength.value = smoothstep(26.5, 27.2, t) * (1.0 - smoothstep(28.5, 29.6, t));
+
+  // Particles
+  iceParticles.update(iceParticles, t, spineFrames[0].pos, roar);
+  breachParticles.update(breachParticles, t);
+  roarRingParticles.update(roarRingParticles, t);
+  vortexParticles.update(vortexParticles, t);
+
+  updateCamera(t, pearlPos);
+
+  // Fade out at very end (29.0..30.0)
+  compositeMat.uniforms.uFade.value = 1.0 - smoothstep(29.0, 30.0, t) * 0.72;
+
+  // 1. Render main scene to HDR target
+  renderer.setRenderTarget(rtScene);
+  renderer.clear();
+  renderer.render(scene, camera);
+
+  // 2. Extract bright regions
+  postQuad.material = brightMat;
+  brightMat.uniforms.tDiffuse.value = rtScene.texture;
+  renderer.setRenderTarget(rtBright);
+  renderer.render(postScene, postCam);
+
+  // 3. Bloom Level 1 (Half-res)
+  postQuad.material = blurMat;
+  blurMat.uniforms.uTexel.value.set(1 / rtBlurA.width, 1 / rtBlurA.height);
+  blurMat.uniforms.tDiffuse.value = rtBright.texture;
+  blurMat.uniforms.uDir.value.set(1, 0);
+  renderer.setRenderTarget(rtBlurA);
+  renderer.render(postScene, postCam);
+
+  blurMat.uniforms.tDiffuse.value = rtBlurA.texture;
+  blurMat.uniforms.uDir.value.set(0, 1);
+  renderer.setRenderTarget(rtBlurB);
+  renderer.render(postScene, postCam);
+
+  // 4. Bloom Level 2 (Quarter-res)
+  blurMat.uniforms.uTexel.value.set(1 / rtBlur2A.width, 1 / rtBlur2A.height);
+  blurMat.uniforms.tDiffuse.value = rtBlurB.texture;
+  blurMat.uniforms.uDir.value.set(1, 0);
+  renderer.setRenderTarget(rtBlur2A);
+  renderer.render(postScene, postCam);
+
+  blurMat.uniforms.tDiffuse.value = rtBlur2A.texture;
+  blurMat.uniforms.uDir.value.set(0, 1);
+  renderer.setRenderTarget(rtBlur2B);
+  renderer.render(postScene, postCam);
+
+  // 5. Final Composite + ACES + Cinematic Grading + Vignette
+  postQuad.material = compositeMat;
+  compositeMat.uniforms.tScene.value = rtScene.texture;
+  compositeMat.uniforms.tBloom1.value = rtBlurB.texture;
+  compositeMat.uniforms.tBloom2.value = rtBlur2B.texture;
+  renderer.setRenderTarget(null);
+  renderer.render(postScene, postCam);
+}
+
+// HUD Events
+const btnMute = document.getElementById('btn-mute');
+const btnReplay = document.getElementById('btn-replay');
+const iconOff = document.getElementById('icon-vol-off');
+const iconOn = document.getElementById('icon-vol-on');
+
+function syncMuteIcon() {
+  iconOff.style.display = isMuted || !audioStarted ? 'block' : 'none';
+  iconOn.style.display = !isMuted && audioStarted ? 'block' : 'none';
+}
+
+document.addEventListener('pointerdown', () => {
+  if (!audioStarted) { initAudio(); syncMuteIcon(); }
+  else if (audioCtx && audioCtx.state === 'suspended') { audioCtx.resume(); }
+}, { passive: true });
+
+btnMute.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!audioStarted) initAudio();
+  isMuted = !isMuted;
+  if (masterGain && audioCtx) masterGain.gain.setTargetAtTime(isMuted ? 0 : 0.72, audioCtx.currentTime, 0.05);
+  syncMuteIcon();
+});
+
+let startTime = performance.now();
+btnReplay.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (isFrozen) {
+    window.location.href = window.location.pathname;
+    return;
+  }
+  startTime = performance.now();
+  roarFired = false;
+  chimeStep = 0;
+});
+
+// Main loop with dynamic resolution scaling
+let lastFrameMs = performance.now();
+let slowFrames = 0;
+let fastFrames = 0;
+
+if (isFrozen) {
+  renderAtTime(frozenT);
+} else {
+  function animate(now) {
+    requestAnimationFrame(animate);
+    const dt = now - lastFrameMs;
+    lastFrameMs = now;
+
+    // Dynamic resolution scaling to hold 60fps
+    if (dt > 21) { slowFrames++; fastFrames = 0; }
+    else if (dt < 15) { fastFrames++; slowFrames = 0; }
+    if (slowFrames > 15 && resScale > 0.65) {
+      resScale = Math.max(0.65, resScale - 0.15);
+      renderer.setPixelRatio(resScale);
+      resizeRTs();
+      slowFrames = 0;
+    } else if (fastFrames > 90 && resScale < Math.min(window.devicePixelRatio || 1, 1.5)) {
+      resScale = Math.min(Math.min(window.devicePixelRatio || 1, 1.5), resScale + 0.1);
+      renderer.setPixelRatio(resScale);
+      resizeRTs();
+      fastFrames = 0;
+    }
+
+    const elapsed = ((now - startTime) / 1000.0) % DURATION;
+    renderAtTime(elapsed);
+    updateAudio(elapsed);
+  }
+  requestAnimationFrame(animate);
+}
+</script>
+</body>
+</html>
